@@ -1,0 +1,5 @@
+{
+  "name": "Copy of CryptoNexus",
+  "description": "A high-performance cryptocurrency trading dashboard mimicking top-tier Android exchanges. Features real-time simulated market data, AI-powered coin analysis via Gemini, and a comprehensive portfolio management interface.",
+  "requestFramePermissions": []
+}
