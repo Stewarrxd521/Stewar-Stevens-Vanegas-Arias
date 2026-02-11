@@ -14,6 +14,8 @@ const MAX_RECOVERY_ATTEMPTS = 2;
 const MAX_DAILY_LOSS = -100.0;
 const RECOVERY_MODE_ENABLED = true;
 const STREAK_THRESHOLD = 3; // 3 consecutive losses to invert
+const SCALE_IN_ROI_STEP = 5;
+const MAX_SCALE_IN_LEVEL = 5;
 
 class TradeStateManager {
     private trades: Map<string, TradeInfo> = new Map();
@@ -531,13 +533,90 @@ export class BotService {
             max_recovery_attempts: 2,
             recovery_reason: '',
             current_pnl: 0, 
-            current_roi: 0 
+            current_roi: 0,
+            scale_in_level: 0 
         };
 
         if (this.stateManager.addTrade(symbol, trade)) {
             this.lastActionTime = Date.now(); // SET TIMESTAMP
             this.orderExecutor.submitCommand({ command: 'OPEN_POSITION', symbol, data: { side: type, quantity, tp, sl } });
         }
+    }
+
+    private async applyScaleIn(trade: TradeInfo, currentPrice: number, roi: number): Promise<void> {
+        if (trade.is_recovery_mode) return;
+        if (trade.scale_in_level >= MAX_SCALE_IN_LEVEL) return;
+
+        const nextLevel = trade.scale_in_level + 1;
+        const requiredRoi = nextLevel * SCALE_IN_ROI_STEP;
+        if (roi < requiredRoi) return;
+
+        const filters = this.getFilters(trade.symbol);
+        let additionalQty = trade.quantity;
+
+        if (this.config.autoAdjustMargin) {
+            try {
+                await this.syncBalance();
+                const maxLeverage = filters.maxLeverage || 20;
+                const maxBuyingPower = this.balance * maxLeverage * 0.90;
+                const additionalCost = additionalQty * currentPrice;
+                if (additionalCost > maxBuyingPower) {
+                    additionalQty = maxBuyingPower / currentPrice;
+                }
+            } catch (e) {
+                this.log(`Scale-In Margin Check Failed: ${trade.symbol}`, 'error');
+                return;
+            }
+        }
+
+        if (filters.stepSize > 0) {
+            const precision = Math.max(0, Math.ceil(Math.abs(Math.log10(filters.stepSize))));
+            const steps = Math.floor(additionalQty / filters.stepSize);
+            additionalQty = parseFloat((steps * filters.stepSize).toFixed(precision));
+        }
+
+        additionalQty = Math.max(additionalQty, filters.minQty);
+
+        if (additionalQty * currentPrice < (filters.minNotional || 5)) {
+            this.log(`⚠️ Scale-In skipped ${trade.symbol}: Size $${(additionalQty * currentPrice).toFixed(2)} < Min Notional`, 'warning');
+            return;
+        }
+
+        if (this.config.mode === 'REAL') {
+            try {
+                this.log(`📡 Sending REAL Scale-In: ${trade.trade_type} ${trade.symbol} (Qty: ${additionalQty})`, 'info');
+                await placeSignedOrder(
+                    this.config.apiKey || '',
+                    this.config.apiSecret || '',
+                    {
+                        symbol: trade.symbol,
+                        side: trade.trade_type === 'LONG' ? 'BUY' : 'SELL',
+                        type: 'MARKET',
+                        quantity: additionalQty
+                    }
+                );
+            } catch (error: any) {
+                this.log(`❌ FAILED REAL SCALE-IN ${trade.symbol}: ${error.message}`, 'error');
+                return;
+            }
+        }
+
+        const prevQty = trade.quantity;
+        const totalQty = prevQty + additionalQty;
+        const weightedEntry = ((trade.entry_price * prevQty) + (currentPrice * additionalQty)) / totalQty;
+
+        trade.entry_price = weightedEntry;
+        trade.quantity = totalQty;
+        trade.scale_in_level = nextLevel;
+
+        if (trade.trade_type === 'LONG') {
+            trade.highest_price = Math.max(trade.highest_price, currentPrice);
+        } else {
+            trade.lowest_price = Math.min(trade.lowest_price, currentPrice);
+        }
+
+        this.lastActionTime = Date.now();
+        this.log(`🚀 Scale-In ${trade.symbol}: Nivel ${requiredRoi}% ejecutado. Nuevo promedio ${weightedEntry.toFixed(6)} | Qty ${totalQty.toFixed(6)}`, 'success');
     }
 
     private async monitorPositions() {
@@ -582,6 +661,8 @@ export class BotService {
             trade.current_roi = roi;
             
             cycleUnrealizedPnL += netPnl; // Add to global accumulator
+
+            await this.applyScaleIn(trade, currentPrice, roi);
 
             if (RECOVERY_MODE_ENABLED && !trade.is_recovery_mode && roi < ROI_CRITICAL_LOSS && trade.recovery_attempts < trade.max_recovery_attempts) {
                 const hasChild = Array.from(this.stateManager['trades'].values()).some(t => t.parentId === symbol);
@@ -663,7 +744,8 @@ export class BotService {
             recovery_reason: reason,
             parentId: parent.symbol,
             current_pnl: 0,
-            current_roi: 0
+            current_roi: 0,
+            scale_in_level: 0
         };
 
         const key = `${parent.symbol}_REC`;
