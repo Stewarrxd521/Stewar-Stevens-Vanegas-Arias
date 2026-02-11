@@ -90,6 +90,9 @@ export interface TradeInfo {
   max_recovery_attempts: number;
   recovery_reason: string;
   parentId?: string; // Link to parent for UI grouping
+
+  // Progressive scaling (5%, 10%, 15%, 20%, 25%)
+  scale_in_level: number;
 }
 
 export interface BotLog {
